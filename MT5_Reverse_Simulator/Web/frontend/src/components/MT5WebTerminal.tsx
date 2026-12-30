@@ -238,6 +238,8 @@ export default function MT5WebTerminal() {
   // Chart drag & slide pan state (0 = live edge, >0 = scrolled into history)
   const [panOffset, setPanOffset] = useState(0);
   const [isMobile, setIsMobile] = useState(false);
+  const [installPrompt, setInstallPrompt] = useState<{ prompt: () => Promise<void>; userChoice: Promise<{ outcome: string }> } | null>(null);
+  const [isInstalled, setIsInstalled] = useState(false);
   const dragRef = React.useRef<{ active: boolean; startX: number; startPan: number; width: number }>({
     active: false,
     startX: 0,
@@ -249,8 +251,34 @@ export default function MT5WebTerminal() {
     const check = () => setIsMobile(window.innerWidth < 768);
     check();
     window.addEventListener('resize', check);
-    return () => window.removeEventListener('resize', check);
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e as unknown as { prompt: () => Promise<void>; userChoice: Promise<{ outcome: string }> });
+    };
+    const onInstalled = () => {
+      setIsInstalled(true);
+      setInstallPrompt(null);
+    };
+    if (window.matchMedia('(display-mode: standalone)').matches) {
+      setIsInstalled(true);
+    }
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    window.addEventListener('appinstalled', onInstalled);
+    return () => {
+      window.removeEventListener('resize', check);
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+      window.removeEventListener('appinstalled', onInstalled);
+    };
   }, []);
+
+  async function handleInstallApp() {
+    if (installPrompt) {
+      await installPrompt.prompt();
+      setInstallPrompt(null);
+    } else {
+      window.alert('To install:\n• Android Chrome: tap Menu (⋮) → "Install app"\n• iPhone Safari: tap Share → "Add to Home Screen"\n• Desktop Chrome/Edge: click the Install icon (⊕) in the address bar.');
+    }
+  }
 
   // Escape key closes modals & menu drawer
   useEffect(() => {
@@ -1880,6 +1908,15 @@ export default function MT5WebTerminal() {
                 <RefreshCw className="h-4 w-4 text-[#5D606B]" />
                 <span>Reset Demo Session</span>
               </button>
+              {!isInstalled && (
+                <button
+                  onClick={() => { handleInstallApp(); setMenuOpen(false); }}
+                  className="flex w-full items-center gap-3 bg-[#EEF6FF] px-4 py-2.5 text-left font-medium text-[#1976D2] hover:bg-[#E3F2FD]"
+                >
+                  <Download className="h-4 w-4 text-[#1976D2]" />
+                  <span>Install App (Mobile / Desktop)</span>
+                </button>
+              )}
             </div>
 
             <div className="border-t border-[#E0E3E8] p-3">
