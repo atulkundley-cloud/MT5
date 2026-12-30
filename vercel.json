@@ -1,0 +1,6 @@
+{
+  "installCommand": "cd MT5_Reverse_Simulator/Web/frontend && npm install",
+  "buildCommand": "cd MT5_Reverse_Simulator/Web/frontend && npm run build",
+  "outputDirectory": "MT5_Reverse_Simulator/Web/frontend/.next",
+  "framework": "nextjs"
+}

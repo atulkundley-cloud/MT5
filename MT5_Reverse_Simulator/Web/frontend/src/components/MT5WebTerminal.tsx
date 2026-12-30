@@ -48,7 +48,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { API_URL, type Metrics, type OverviewResponse, type SettingsRecord, WS_URL, apiFetch } from '@/lib/api';
+import { API_URL, type Metrics, type OverviewResponse, type SettingsRecord, apiFetch, getEffectiveWsUrl } from '@/lib/api';
 import MT5AuthDialog from '@/components/MT5AuthDialog';
 
 type Timeframe = 'M1' | 'M5' | 'M15' | 'M30' | 'H1' | 'H4' | 'D1' | 'W1' | 'MN';
@@ -237,12 +237,20 @@ export default function MT5WebTerminal() {
   const [mobileView, setMobileView] = useState<'chart' | 'quotes' | 'trade'>('chart');
   // Chart drag & slide pan state (0 = live edge, >0 = scrolled into history)
   const [panOffset, setPanOffset] = useState(0);
+  const [isMobile, setIsMobile] = useState(false);
   const dragRef = React.useRef<{ active: boolean; startX: number; startPan: number; width: number }>({
     active: false,
     startX: 0,
     startPan: 0,
     width: 1,
   });
+
+  useEffect(() => {
+    const check = () => setIsMobile(window.innerWidth < 768);
+    check();
+    window.addEventListener('resize', check);
+    return () => window.removeEventListener('resize', check);
+  }, []);
 
   // Escape key closes modals & menu drawer
   useEffect(() => {
@@ -370,42 +378,86 @@ export default function MT5WebTerminal() {
     setData(null);
   }
 
-  // Real-time zero-delay WebSocket stream (live market ticks + account events)
+  // Real-time zero-delay WebSocket stream (backend WS locally, OR direct Binance WS on Vercel!)
   useEffect(() => {
     if (!token || !userId) return;
-    // Fetch initial snapshot of live quotes immediately
-    apiFetch<{ quotes: WatchSymbol[] }>('/api/market/quotes').then((res) => {
-      if (!res?.quotes?.length) return;
+    const effectiveWs = getEffectiveWsUrl();
+
+    if (effectiveWs) {
+      apiFetch<{ quotes: WatchSymbol[] }>('/api/market/quotes').then((res) => {
+        if (!res?.quotes?.length) return;
+        setWatchlist((prev) =>
+          prev.map((item) => {
+            const live = res.quotes.find((q) => q.symbol === item.symbol);
+            return live ? { ...item, ...live } : item;
+          })
+        );
+      }).catch(() => {});
+
+      const ws = new WebSocket(effectiveWs);
+      ws.onopen = () => {
+        setWsConnected(true);
+        ws.send(JSON.stringify({ type: 'subscribe', userId }));
+      };
+      ws.onclose = () => setWsConnected(false);
+      ws.onmessage = (evt) => {
+        try {
+          const msg = JSON.parse(evt.data) as { event?: string; payload?: WatchSymbol };
+          if (msg.event === 'market_tick' && msg.payload?.symbol) {
+            const tick = msg.payload;
+            setWatchlist((prev) =>
+              prev.map((item) => (item.symbol === tick.symbol ? { ...item, bid: tick.bid, ask: tick.ask, up: tick.up, changePct: tick.changePct, source: tick.source } : item))
+            );
+            return;
+          }
+          loadOverview(token);
+        } catch {
+          loadOverview(token);
+        }
+      };
+      return () => ws.close();
+    }
+
+    // Direct Browser → Binance Public Spot WebSocket (works 100% standalone on Vercel!)
+    const mapSym: Record<string, string> = {
+      BTCUSDT: 'BTCUSD', ETHUSDT: 'ETHUSD', SOLUSDT: 'SOLUSD',
+      BNBUSDT: 'BNBUSD', EURUSDT: 'EURUSD', GBPUSDT: 'GBPUSD', PAXGUSDT: 'XAUUSD',
+    };
+    const binWs = new WebSocket('wss://stream.binance.com:9443/stream?streams=btcusdt@bookTicker/ethusdt@bookTicker/solusdt@bookTicker/bnbusdt@bookTicker/eurusdt@bookTicker/gbpusdt@bookTicker/paxgusdt@bookTicker');
+    binWs.onopen = () => setWsConnected(true);
+    binWs.onclose = () => setWsConnected(false);
+    binWs.onmessage = (evt) => {
+      try {
+        const msg = JSON.parse(evt.data) as { data?: { s?: string; b?: string; a?: string } };
+        const d = msg.data;
+        if (!d?.s || !d.b || !d.a) return;
+        const mapped = mapSym[d.s];
+        if (!mapped) return;
+        setWatchlist((prev) =>
+          prev.map((item) => {
+            if (item.symbol !== mapped) return item;
+            const bid = Number(Number(d.b).toFixed(item.digits));
+            const ask = Number(Number(d.a).toFixed(item.digits));
+            return { ...item, bid, ask, up: bid >= item.bid, source: 'live' };
+          })
+        );
+      } catch { /* ignore */ }
+    };
+    const simTimer = window.setInterval(() => {
       setWatchlist((prev) =>
         prev.map((item) => {
-          const live = res.quotes.find((q) => q.symbol === item.symbol);
-          return live ? { ...item, ...live } : item;
+          if (item.source === 'live') return item;
+          const spread = item.ask - item.bid;
+          const step = (Math.random() - 0.495) * 2 * item.point * 2;
+          const nextBid = Number((item.bid + step).toFixed(item.digits));
+          return { ...item, bid: nextBid, ask: Number((nextBid + spread).toFixed(item.digits)), up: step >= 0 };
         })
       );
-    }).catch(() => {});
-
-    const ws = new WebSocket(WS_URL);
-    ws.onopen = () => {
-      setWsConnected(true);
-      ws.send(JSON.stringify({ type: 'subscribe', userId }));
+    }, 450);
+    return () => {
+      binWs.close();
+      window.clearInterval(simTimer);
     };
-    ws.onclose = () => setWsConnected(false);
-    ws.onmessage = (evt) => {
-      try {
-        const msg = JSON.parse(evt.data) as { event?: string; payload?: WatchSymbol };
-        if (msg.event === 'market_tick' && msg.payload?.symbol) {
-          const tick = msg.payload;
-          setWatchlist((prev) =>
-            prev.map((item) => (item.symbol === tick.symbol ? { ...item, bid: tick.bid, ask: tick.ask, up: tick.up, changePct: tick.changePct, source: tick.source } : item))
-          );
-          return;
-        }
-        loadOverview(token);
-      } catch {
-        loadOverview(token);
-      }
-    };
-    return () => ws.close();
   }, [token, userId, loadOverview]);
 
   async function executeOrder(direction: 'BUY' | 'SELL') {
@@ -521,7 +573,7 @@ export default function MT5WebTerminal() {
     loadOverview(token);
   }
 
-  // Price bounds for SVG chart
+  // Price bounds for SVG chart (responsive viewBox so candles & labels stay crisp on mobile!)
   const { minPrice, maxPrice, priceRange } = useMemo(() => {
     let mn = Infinity;
     let mx = -Infinity;
@@ -533,10 +585,11 @@ export default function MT5WebTerminal() {
     return { minPrice: mn - pad, maxPrice: mx + pad, priceRange: mx - mn + pad * 2 };
   }, [candles, activeSym.point]);
 
-  const chartW = 920;
-  const chartH = 320;
-  const plotW = chartW - 72;
-  const plotH = chartH - 26;
+  const chartW = isMobile ? 420 : 920;
+  const chartH = isMobile ? 360 : 320;
+  const axisW = isMobile ? 64 : 72;
+  const plotW = chartW - axisW;
+  const plotH = chartH - 28;
   const yOf = (p: number) => plotH - ((p - minPrice) / priceRange) * plotH;
   const stepX = plotW / Math.max(1, candles.length);
 
@@ -586,8 +639,52 @@ export default function MT5WebTerminal() {
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-white text-[#1E222D] select-none">
-      {/* ============== TOP SLIM TOOLBAR (42px, Pixel-Exact MT5 Web) ============== */}
-      <header className="flex h-[42px] shrink-0 items-center justify-between border-b border-[#E5E7EB] bg-white px-0 text-[12px]">
+      {/* ============== MOBILE TOP HEADER (Clean, zero clipping on 360px+) ============== */}
+      <header className="flex h-[48px] shrink-0 items-center justify-between border-b border-[#E5E7EB] bg-white px-2 md:hidden">
+        <div className="flex items-center gap-2 min-w-0">
+          <button
+            aria-label="Open menu"
+            onClick={() => setMenuOpen((v) => !v)}
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded text-[#333333] hover:bg-[#F5F7FA]"
+          >
+            <Menu className="h-5 w-5" />
+          </button>
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 text-[14px] font-semibold leading-tight text-[#1E222D]">
+              <span className="truncate">{activeSym.symbol}</span>
+              <span className="text-[11px] font-medium text-[#1976D2]">{timeframe}</span>
+              {invertChart && (
+                <span className="rounded bg-[#EF5350] px-1 py-0.2 text-[9px] font-bold text-white">INV</span>
+              )}
+            </div>
+            <div className="flex items-center gap-1 text-[10px] text-[#5D606B] leading-tight">
+              <span className={`h-1.5 w-1.5 rounded-full ${wsConnected ? 'bg-[#26A69A]' : 'bg-amber-400'}`} />
+              <span>{wsConnected ? 'Live' : 'Connecting'}</span>
+              <span className="mx-0.5">·</span>
+              <span className="tabular-nums font-medium">{activeSym.bid.toFixed(activeSym.digits)}</span>
+            </div>
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            onClick={() => setInvertChart((v) => !v)}
+            className={`h-8 rounded px-2 text-[11px] font-semibold ${
+              invertChart ? 'bg-[#EF5350] text-white' : 'bg-[#F0F3F7] text-[#333333]'
+            }`}
+          >
+            {invertChart ? 'Normal' : 'Invert'}
+          </button>
+          <button
+            onClick={() => setFundsModalOpen(true)}
+            className="h-8 rounded bg-[#E3F2FD] px-2.5 text-[11px] font-semibold text-[#1976D2]"
+          >
+            + Funds
+          </button>
+        </div>
+      </header>
+
+      {/* ============== DESKTOP TOP SLIM TOOLBAR (42px, Pixel-Exact MT5 Web) ============== */}
+      <header className="hidden h-[42px] shrink-0 items-center justify-between border-b border-[#E5E7EB] bg-white px-0 text-[12px] md:flex">
         <div className="flex items-center overflow-x-auto">
           {/* Hamburger aligned directly over 44px left rail */}
           <button
@@ -865,9 +962,32 @@ export default function MT5WebTerminal() {
         {/* Right Split Container: Top (Chart + Market Watch) & Bottom (Toolbox) */}
         <div className="flex flex-1 flex-col overflow-hidden">
           {/* UPPER PANE: Chart Canvas + Market Watch */}
-          <div className={`${mobileView === 'trade' ? 'hidden md:flex' : 'flex'} flex-1 md:flex-[60] min-h-0 overflow-hidden border-b border-[#E5E7EB]`}>
+          <div className={`${mobileView === 'trade' ? 'hidden md:flex' : 'flex'} flex-1 flex-col md:flex-row md:flex-[60] min-h-0 overflow-hidden border-b border-[#E5E7EB]`}>
             {/* Main Chart Area */}
-            <div className={`${mobileView === 'quotes' ? 'hidden md:block' : 'block'} relative flex-1 overflow-hidden bg-white`}>
+            <div className={`${mobileView === 'quotes' ? 'hidden md:block' : 'flex flex-col md:block'} relative flex-1 min-h-0 overflow-hidden bg-white`}>
+              {/* Mobile Compact Timeframe + Zoom Strip (inside Chart view) */}
+              <div className="flex items-center justify-between gap-1 border-b border-[#E5E7EB] bg-[#FAFAFB] px-2 py-1 md:hidden">
+                <div className="flex items-center gap-0.5 overflow-x-auto">
+                  {(['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1', 'W1', 'MN'] as Timeframe[]).map((tf) => (
+                    <button
+                      key={tf}
+                      onClick={() => { setTimeframe(tf); setPanOffset(0); }}
+                      className={`shrink-0 rounded px-2 py-1 text-[11px] font-medium ${
+                        timeframe === tf ? 'bg-[#E3F2FD] text-[#1976D2] font-semibold' : 'text-[#5D606B]'
+                      }`}
+                    >
+                      {tf}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex shrink-0 items-center gap-0.5 pl-1 border-l border-[#E5E7EB]">
+                  <button onClick={handleZoomIn} className="flex h-7 w-7 items-center justify-center rounded text-[#333333] active:bg-[#E5E7EB]" aria-label="Zoom in"><Plus className="h-4 w-4" /></button>
+                  <button onClick={handleZoomOut} className="flex h-7 w-7 items-center justify-center rounded text-[#333333] active:bg-[#E5E7EB]" aria-label="Zoom out"><Minus className="h-4 w-4" /></button>
+                </div>
+              </div>
+
+              {/* Chart SVG wrapper */}
+              <div className="relative flex-1 min-h-0 md:h-full md:w-full">
               {/* Top-Left Inline MT5 Chart Header (exact plain text, shows [INVERTED] when flipped) */}
               <div className="pointer-events-none absolute left-2.5 top-1.5 z-10 flex items-center gap-2 text-[12px] text-[#222222]">
                 <span>{activeSym.symbol}, {timeframe}: {activeSym.desc}</span>
@@ -1073,18 +1193,47 @@ export default function MT5WebTerminal() {
                   );
                 })()}
 
-                {/* Interactive Crosshair */}
+                {/* Crosshair */}
                 {crosshairPos && activeTool === 'crosshair' && (
                   <g>
                     <line x1={crosshairPos.x} y1={0} x2={crosshairPos.x} y2={plotH} stroke="#94A3B8" strokeDasharray="3 3" strokeWidth={1} />
                     <line x1={0} y1={crosshairPos.y} x2={plotW} y2={crosshairPos.y} stroke="#94A3B8" strokeDasharray="3 3" strokeWidth={1} />
-                    <rect x={plotW} y={crosshairPos.y - 9} width={68} height={18} rx={2} fill="#1E222D" />
-                    <text x={plotW + 5} y={crosshairPos.y + 3.5} fontSize={10} fill="#FFFFFF">
+                    <rect x={plotW} y={crosshairPos.y - 9} width={axisW - 2} height={18} rx={2} fill="#1E222D" />
+                    <text x={plotW + 4} y={crosshairPos.y + 3.5} fontSize={10} fill="#FFFFFF">
                       {crosshairPos.price.toFixed(activeSym.digits)}
                     </text>
                   </g>
                 )}
               </svg>
+              </div>
+
+              {/* Mobile Thumb-Friendly Quick Order Bar (always visible under Chart on phones!) */}
+              <div className="flex items-center justify-between gap-2 border-t border-[#E5E7EB] bg-white px-2.5 py-2 md:hidden">
+                <button
+                  disabled={busy}
+                  onClick={() => executeOrder('SELL')}
+                  className="flex-1 rounded-[4px] bg-[#EF5350] py-2 text-center text-white active:bg-[#D32F2F] disabled:opacity-60"
+                >
+                  <div className="text-[9px] font-medium uppercase opacity-90">SELL {orderMode !== 'BOTH' ? `(${orderMode})` : ''}</div>
+                  <div className="text-[13px] font-bold tabular-nums leading-tight">{activeSym.bid.toFixed(activeSym.digits)}</div>
+                </button>
+                <div className="flex flex-col items-center">
+                  <span className="text-[9px] text-[#5D606B] mb-0.5">LOT</span>
+                  <div className="flex items-center rounded border border-[#DCDCDC] bg-[#FAFAFB]">
+                    <button onClick={() => setOrderLot((l) => Math.max(0.01, Number((l - 0.1).toFixed(2))))} className="px-1.5 py-1 text-[13px] font-bold text-[#333333]">−</button>
+                    <span className="min-w-[38px] text-center text-[12px] font-semibold tabular-nums">{orderLot.toFixed(2)}</span>
+                    <button onClick={() => setOrderLot((l) => Number((l + 0.1).toFixed(2)))} className="px-1.5 py-1 text-[13px] font-bold text-[#333333]">+</button>
+                  </div>
+                </div>
+                <button
+                  disabled={busy}
+                  onClick={() => executeOrder('BUY')}
+                  className="flex-1 rounded-[4px] bg-[#1976D2] py-2 text-center text-white active:bg-[#1565C0] disabled:opacity-60"
+                >
+                  <div className="text-[9px] font-medium uppercase opacity-90">BUY {orderMode !== 'BOTH' ? `(${orderMode})` : ''}</div>
+                  <div className="text-[13px] font-bold tabular-nums leading-tight">{activeSym.ask.toFixed(activeSym.digits)}</div>
+                </button>
+              </div>
             </div>
 
             {/* RIGHT PANEL: Market Watch Quotes Table (Full width on mobile Quotes view, ~328px on desktop) */}
@@ -1174,10 +1323,78 @@ export default function MT5WebTerminal() {
               <div className="bg-red-50 px-4 py-1 text-[11px] text-red-700 border-b border-red-200">{error}</div>
             )}
 
-            {/* TAB 1: POSITIONS (Exact MT5 Web Terminal Layout) */}
+            {/* TAB 1: POSITIONS (Mobile Native Cards + Desktop Exact MT5 Table) */}
             {bottomTab === 'positions' && (
               <div className="flex flex-1 flex-col overflow-hidden">
-                <div className="overflow-auto flex-1">
+                {/* Mobile Native MT5 Trade Status View */}
+                <div className="flex-1 overflow-y-auto md:hidden">
+                  <div className="border-b border-[#E5E7EB] bg-[#F8FAFC] px-3 py-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-medium uppercase text-[#5D606B]">Floating P/L</span>
+                      <span className={`text-[18px] font-bold tabular-nums ${floatingSum >= 0 ? 'text-[#1976D2]' : 'text-[#EF5350]'}`}>
+                        {fmtMt5Num(floatingSum)} <span className="text-[12px] text-[#EF5350]">USD</span>
+                      </span>
+                    </div>
+                    <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-[12px]">
+                      <div className="flex justify-between"><span className="text-[#5D606B]">Balance:</span><strong className="tabular-nums">{fmtMt5Num(summaryBalance)}</strong></div>
+                      <div className="flex justify-between"><span className="text-[#5D606B]">Equity:</span><strong className="tabular-nums">{fmtMt5Num(summaryEquity)}</strong></div>
+                      <div className="flex justify-between"><span className="text-[#5D606B]">Margin:</span><strong className="tabular-nums">{fmtMt5Num(summaryMargin)}</strong></div>
+                      <div className="flex justify-between"><span className="text-[#5D606B]">Free:</span><strong className="tabular-nums">{fmtMt5Num(summaryFreeMargin)}</strong></div>
+                    </div>
+                    <div className="mt-2.5 flex gap-2">
+                      <button onClick={() => setFundsModalOpen(true)} className="flex-1 rounded bg-[#36B357] py-1.5 text-[12px] font-semibold text-white">
+                        + Add Funds
+                      </button>
+                      <button onClick={() => setOrderModalOpen(true)} className="flex-1 rounded bg-[#E3F2FD] py-1.5 text-[12px] font-semibold text-[#1976D2]">
+                        New Order
+                      </button>
+                      {displayPositions.length > 0 && (
+                        <button onClick={handleCloseAll} disabled={busy} className="rounded bg-red-50 px-3 py-1.5 text-[12px] font-semibold text-[#EF5350]">
+                          Close All
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {displayPositions.length === 0 ? (
+                    <div className="py-12 text-center text-[13px] text-[#5D606B]">You don’t have any positions</div>
+                  ) : (
+                    <div className="divide-y divide-[#E5E7EB]">
+                      {displayPositions.map((p) => (
+                        <div key={`m-${p.ticket}-${p.strategyTag}`} className="flex items-center justify-between px-3 py-2.5">
+                          <div>
+                            <div className="flex items-center gap-1.5 text-[13px]">
+                              <span className="font-semibold text-[#1E222D]">{p.symbol}</span>
+                              <span className={`font-semibold ${p.direction === 'BUY' ? 'text-[#1976D2]' : 'text-[#EF5350]'}`}>
+                                {p.direction.toLowerCase()} {p.volume.toFixed(2)}
+                              </span>
+                              <span className={`rounded px-1 py-0.5 text-[9px] font-semibold ${p.strategyTag === 'NORMAL' ? 'bg-slate-100 text-slate-700' : 'bg-blue-50 text-[#1976D2]'}`}>
+                                {p.strategyTag}
+                              </span>
+                            </div>
+                            <div className="mt-0.5 text-[11px] tabular-nums text-[#5D606B]">
+                              {p.openPrice} → {p.currentPrice}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <span className={`text-[14px] font-bold tabular-nums ${p.floatingPL >= 0 ? 'text-[#1976D2]' : 'text-[#EF5350]'}`}>
+                              {fmtMt5Num(p.floatingPL)}
+                            </span>
+                            <button
+                              onClick={() => handleClosePosition(p.ticket)}
+                              disabled={busy}
+                              className="rounded border border-red-200 bg-red-50 px-2 py-1 text-[10px] font-semibold text-[#EF5350]"
+                            >
+                              Close
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Desktop Exact MT5 Table */}
+                <div className="hidden overflow-auto flex-1 md:block">
                   <table className="w-full text-[12px]">
                     <thead className="sticky top-0 border-b border-[#E5E7EB] bg-white text-[11px] text-[#5D606B]">
                       <tr>
@@ -1293,7 +1510,29 @@ export default function MT5WebTerminal() {
                   </button>
                 </div>
                 <div className="flex-1 overflow-auto">
-                  <table className="w-full text-[12px]">
+                  {/* Mobile History Cards */}
+                  <div className="divide-y divide-[#E5E7EB] md:hidden">
+                    {displayTrades.map((t) => (
+                      <div key={`mh-${t.ticket}-${t.strategyTag}`} className="flex items-center justify-between px-3 py-2.5">
+                        <div>
+                          <div className="flex items-center gap-1.5 text-[13px]">
+                            <span className="font-semibold text-[#1E222D]">{t.symbol}</span>
+                            <span className={`font-semibold ${t.direction === 'BUY' ? 'text-[#1976D2]' : 'text-[#EF5350]'}`}>
+                              {t.direction.toLowerCase()} {t.volume.toFixed(2)}
+                            </span>
+                            <span className="rounded bg-slate-100 px-1 py-0.5 text-[9px] font-semibold text-slate-700">{t.strategyTag}</span>
+                          </div>
+                          <div className="mt-0.5 text-[11px] tabular-nums text-[#5D606B]">
+                            {t.openPrice} → {t.closePrice} · Costs ${fmtMt5Num(t.commission + t.slippageCost)}
+                          </div>
+                        </div>
+                        <div className={`text-[14px] font-bold tabular-nums ${t.netPL >= 0 ? 'text-[#1976D2]' : 'text-[#EF5350]'}`}>
+                          {fmtMt5Num(t.netPL)}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  <table className="hidden w-full text-[12px] md:table">
                     <thead className="sticky top-0 border-b border-[#E5E7EB] bg-white text-[11px] text-[#5D606B]">
                       <tr>
                         <th className="py-1.5 pl-3 text-left font-normal">Symbol</th>
